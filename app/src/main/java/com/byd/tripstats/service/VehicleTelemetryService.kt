@@ -571,7 +571,7 @@ class VehicleTelemetryService : Service() {
                         batteryVoltageHistoryRepository?.onTelemetry(telemetry)
                         tripRepository?.processTelemetry(telemetry)
                         chargingRepository?.onTelemetry(telemetry, carConfig)
-                        abrpConnectionManager?.onTelemetry(telemetry, carConfig, serviceScope)
+                        abrpConnectionManager?.onTelemetry(telemetry, carConfig, serviceScope, vehicleDataSource.lastFeatureEventElapsedMs)
                         com.byd.tripstats.server.LiveStatusHolder.update(telemetry, carConfig)
                         mqttConnectionManager?.onTelemetry(telemetry, carConfig, serviceScope)
                         cellImbalanceMonitor?.onTelemetry(telemetry)

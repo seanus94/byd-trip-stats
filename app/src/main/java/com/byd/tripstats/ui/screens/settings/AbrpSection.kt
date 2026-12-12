@@ -175,7 +175,7 @@ internal fun AbrpConnectionSection(context: Context, scope: CoroutineScope) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                if (sendCalculated) "ABRP gets the projected range from your recent consumption (falls back to the car's figure if none yet)"
+                                if (sendCalculated) "ABRP gets a range calculated from the live SoC and your recent consumption. Nothing is sent at start-up until fresh data is in."
                                 else "ABRP gets the car's own range estimate",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

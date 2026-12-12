@@ -1,26 +1,61 @@
 package com.byd.tripstats.connections
 
+import android.content.Context
+
 /**
- * The newest projected (calculated) range from DashboardViewModel.projectRange, shared with the
- * ABRP uploader. The service and the UI run in the same process, so a plain in-memory holder is
- * enough. Empty until the dashboard has projected once since the app started.
+ * The consumption rate (Wh/km) the dashboard's range projection is using, shared with the ABRP
+ * uploader so it can send a range calculated from the car's *current* SoC:
+ *
+ *     range = usable kWh × SoC ÷ rate
+ *
+ * which is how DashboardViewModel.projectRange turns energy into km. The rate is kept on disk, so
+ * the uploader can calculate the range right after start-up without waiting for the dashboard;
+ * it is never a range from an earlier drive.
  */
 object CalculatedRangeHolder {
-    /** A projection older than this is treated as stale and not sent to ABRP. */
-    const val MAX_AGE_MS = 5 * 60 * 1000L
+    private const val PREFS = "abrp_calculated_range"
+    private const val KEY_RATE = "wh_per_km"
 
-    @Volatile private var rangeKm: Double? = null
-    @Volatile private var updatedAtMs: Long = 0L
+    @Volatile private var whPerKm: Double? = null
+    @Volatile private var prefs: android.content.SharedPreferences? = null
 
-    fun publish(km: Double?) {
-        if (km == null || !km.isFinite() || km <= 0.0) return
-        rangeKm = km
-        updatedAtMs = System.currentTimeMillis()
+    fun init(context: Context) {
+        if (prefs != null) return
+        val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs = p
+        if (whPerKm == null) p.getFloat(KEY_RATE, -1f).takeIf { it > 0f }?.let { whPerKm = it.toDouble() }
     }
 
-    /** The calculated range if it was projected within [MAX_AGE_MS], else null. */
-    fun fresh(nowMs: Long = System.currentTimeMillis()): Double? {
-        val km = rangeKm ?: return null
-        return if (nowMs - updatedAtMs <= MAX_AGE_MS) km else null
+    /** Called by the dashboard after each projection with the rate it used (null = no projection). */
+    fun publishRate(rate: Double?) {
+        if (rate == null || !rate.isFinite() || rate <= 0.0) return
+        val changed = whPerKm?.let { kotlin.math.abs(it - rate) >= 0.5 } ?: true
+        whPerKm = rate
+        if (changed) prefs?.edit()?.putFloat(KEY_RATE, rate.toFloat())?.apply()
+    }
+
+    /** The newest rate from the dashboard, or the saved one; null if no projection has ever run. */
+    fun rate(): Double? = whPerKm
+
+    /**
+     * The calculated range for this telemetry: the car's usable kWh × its current SoC ÷ the
+     * dashboard's rate, or ÷ the car's rated consumption if no projection has ever run (as the
+     * dashboard does before it has driving data — its "Baseline").
+     */
+    fun calculatedRangeKm(
+        telemetry: com.byd.tripstats.data.model.VehicleTelemetry,
+        car: com.byd.tripstats.data.config.CarConfig?,
+    ): Double? {
+        car ?: return null
+        val usableKwh = if (car.isPhev) car.phevUsableBatteryKwh ?: car.batteryKwh else car.batteryKwh
+        val soc = telemetry.soc.takeIf { it > 0 } ?: telemetry.socPanel.toDouble()
+        val rate = rate() ?: car.referenceConsumptionKwhPer100km * 10.0
+        return rangeKm(usableKwh, soc, rate)
+    }
+
+    /** Range in km for [socPct] of [usableKwh] at [rateWhPerKm]. */
+    fun rangeKm(usableKwh: Double, socPct: Double, rateWhPerKm: Double): Double? {
+        if (usableKwh <= 0.0 || socPct <= 0.0 || rateWhPerKm <= 0.0) return null
+        return usableKwh * 1000.0 * (socPct / 100.0) / rateWhPerKm
     }
 }

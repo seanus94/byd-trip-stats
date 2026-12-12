@@ -28,6 +28,14 @@ class AbrpConnectionManager(context: Context) {
     @Volatile private var lastUploadAtMs: Long = 0L
 
     companion object {
+        private const val TAG = "AbrpConnectionManager"
+        /** How long the SoC must hold steady after the first live reading before uploads start. */
+        private const val SETTLE_MS = 15_000L
+        /** SoC movement allowed during the settle wait (fast DC charging moves ~0.8% in 15 s). */
+        private const val SETTLE_SOC_TOLERANCE = 1.0
+        /** Start anyway this long into a session if no live event from the car has arrived. */
+        private const val NO_EVENT_FALLBACK_MS = 45_000L
+
         /**
          * The state of charge to send in ABRP's `soc` field: the reading chosen under Settings →
          * Preferences → Battery (Panel by default), as the dashboard, trip history and Telegram
@@ -42,13 +50,76 @@ class AbrpConnectionManager(context: Context) {
             if (source == SocSource.PANEL && socPanel > 0) socPanel.toDouble() else socBms
     }
 
+    init { CalculatedRangeHolder.init(appContext) }
+
+    // ── Start-of-session gate ────────────────────────────────────────────────
+    // At start-up the app shows the last saved snapshot for a fast start, so the first readings
+    // can be the previous drive's SoC. Sending those makes ABRP see a sudden SoC drop once the
+    // live value arrives, which it learns as consumption. So nothing is sent until the car has
+    // delivered live data this session, the SoC has held steady, and a range has been
+    // calculated from it.
+    @Volatile private var sessionActive = false
+    @Volatile private var sessionStartElapsedMs = 0L
+    @Volatile private var firstLiveElapsedMs = 0L
+    @Volatile private var settleSoc: Double? = null
+    @Volatile private var ready = false
+
+    private fun sessionReady(telemetry: VehicleTelemetry, carConfig: CarConfig?, lastSdkEventElapsedMs: Long): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val active = telemetry.isCarOn || telemetry.isCharging
+        if (!active) {
+            if (sessionActive) Log.i(TAG, "Session ended — ABRP uploads paused until fresh data")
+            sessionActive = false
+            ready = false
+            return false
+        }
+        if (!sessionActive) {
+            sessionActive = true
+            ready = false
+            sessionStartElapsedMs = now
+            firstLiveElapsedMs = 0L
+            settleSoc = null
+        }
+        if (ready) return true
+
+        // 1. Live data from the car since this session began (not the restored snapshot). If the
+        //    car's event feed never fires, the service's regular polling has replaced the
+        //    snapshot well within NO_EVENT_FALLBACK_MS, so go on from there.
+        if (lastSdkEventElapsedMs <= sessionStartElapsedMs &&
+            now - sessionStartElapsedMs < NO_EVENT_FALLBACK_MS) return false
+        // The SoC ABRP will be sent, and the BMS one the range uses, must both be live.
+        val soc = socForAbrp(prefs.getCachedSocSource(), telemetry.socPanel, telemetry.soc)
+        if (soc <= 0.0 || (telemetry.soc <= 0.0 && telemetry.socPanel <= 0)) return false
+        if (firstLiveElapsedMs == 0L) {
+            firstLiveElapsedMs = now
+            settleSoc = soc
+            return false
+        }
+        // 2. SoC steady for SETTLE_MS — a stale value being replaced restarts the wait.
+        val held = settleSoc
+        if (held == null || kotlin.math.abs(soc - held) > SETTLE_SOC_TOLERANCE) {
+            firstLiveElapsedMs = now
+            settleSoc = soc
+            return false
+        }
+        if (now - firstLiveElapsedMs < SETTLE_MS) return false
+        // 3. A range calculated from that SoC.
+        if (CalculatedRangeHolder.calculatedRangeKm(telemetry, carConfig) == null) return false
+
+        ready = true
+        Log.i(TAG, "Fresh data confirmed ${(now - sessionStartElapsedMs) / 1000}s into session — ABRP uploads start")
+        return true
+    }
+
     fun onTelemetry(
         telemetry: VehicleTelemetry,
         carConfig: CarConfig?,
-        scope: CoroutineScope
+        scope: CoroutineScope,
+        lastSdkEventElapsedMs: Long = Long.MAX_VALUE,
     ) {
         val config = AbrpConnectionStore.load(appContext)
         if (!config.enabled || config.userToken.isBlank()) return
+        if (!sessionReady(telemetry, carConfig, lastSdkEventElapsedMs)) return
         // Skip uploads while the car is turned off and not charging — ABRP only cares about
         // active driving/charging telemetry, and the foreground service stays alive 24/7
         // (keepServiceAliveWhenOff defaults to true), so without this gate the loop
@@ -137,7 +208,7 @@ class AbrpConnectionManager(context: Context) {
         // (statisticElecDrivingRangeValue) when the setting is off or no fresh projection exists,
         // so ABRP never keeps showing a stale range from another source.
         val calculated = if (AbrpConnectionStore.load(appContext).sendCalculatedRange)
-            CalculatedRangeHolder.fresh() else null
+            CalculatedRangeHolder.calculatedRangeKm(telemetry, carConfig) else null
         val range = calculated ?: telemetry.electricDrivingRangeKm.takeIf { it > 0 }?.toDouble()
         range?.let { payload.put("est_battery_range", Math.round(it * 10.0) / 10.0) }
         telemetry.soh.takeIf { it > 0 }?.let { payload.put("soh", it) }

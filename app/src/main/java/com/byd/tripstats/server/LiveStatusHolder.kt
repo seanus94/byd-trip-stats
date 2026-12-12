@@ -12,11 +12,13 @@ import org.json.JSONObject
 object LiveStatusHolder {
     @Volatile private var telemetry: VehicleTelemetry? = null
     @Volatile private var carName: String? = null
+    @Volatile private var car: CarConfig? = null
     @Volatile private var updatedAtMs: Long = 0L
 
     fun update(t: VehicleTelemetry, car: CarConfig?) {
         telemetry = t
         carName = car?.displayName
+        this.car = car
         updatedAtMs = System.currentTimeMillis()
     }
 
@@ -29,7 +31,7 @@ object LiveStatusHolder {
             put("soc", t.soc)
             put("socPanel", t.socPanel)
             put("carRangeKm", t.electricDrivingRangeKm)
-            put("calculatedRangeKm", CalculatedRangeHolder.fresh() ?: JSONObject.NULL)
+            put("calculatedRangeKm", CalculatedRangeHolder.calculatedRangeKm(t, car) ?: JSONObject.NULL)
             put("isCarOn", t.isCarOn)
             put("isCharging", t.isCharging)
             put("chargingKw", t.chargingPower)

@@ -1591,8 +1591,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 projectedEvRangeKm(remainingEnergyWh, rate, baselineWhPerKm, isPhev, referenceWhPerKm)
             else null
         val usedWhPerKm = projectedRange?.let { projectionWhPerKm(rate, baselineWhPerKm, isPhev, referenceWhPerKm) }
-        // Share with the ABRP uploader, which sends it as est_battery_range (see AbrpConnectionManager).
-        com.byd.tripstats.connections.CalculatedRangeHolder.publish(projectedRange)
+        // Share the rate with the ABRP uploader, which applies it to the live SoC (AbrpConnectionManager).
+        com.byd.tripstats.connections.CalculatedRangeHolder.publishRate(usedWhPerKm)
         return RangeProjection(projectedRange, usedWhPerKm, rangeRate.model)
     }
 
