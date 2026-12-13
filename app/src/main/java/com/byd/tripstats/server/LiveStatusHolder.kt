@@ -44,6 +44,12 @@ object LiveStatusHolder {
             put("outsideTempC", t.instrumentOutCarTemperature ?: JSONObject.NULL)
             put("hvVoltage", t.batteryTotalVoltage)
             put("soh", t.soh)
+            put("session", JSONObject().apply {
+                put("active", com.byd.tripstats.util.CarSession.active)
+                put("ready", com.byd.tripstats.util.CarSession.ready)
+                put("powerLevel", t.bodyworkPowerLevel ?: JSONObject.NULL)
+                put("switchOnAt", com.byd.tripstats.util.CarSession.switchOn?.atMs ?: JSONObject.NULL)
+            })
             put("tyrePsi", JSONObject().apply {
                 put("fl", t.tyrePressureLF); put("fr", t.tyrePressureRF)
                 put("rl", t.tyrePressureLR); put("rr", t.tyrePressureRR)

@@ -542,6 +542,10 @@ class VehicleTelemetryService : Service() {
                         lastTelemetry.isCharging && lastTelemetry.chargingPower > 23.0 -> 1_000L
                         lastTelemetry.isCharging -> 30_000L      // AC/slow charging: 30s for SoC granularity
                         msSinceLastEvent < 60_000L -> 5_000L     // car awake (recent SDK event) but not driving
+                        // Switched on and parked (CarSession — on DiLink 5 a running app means the car
+                        // is on, where SDK events may never be stamped): keep reading every 5 s so ABRP,
+                        // the dashboard and the switch-on reading stay current, not every 5 min.
+                        com.byd.tripstats.util.CarSession.active -> 5_000L
                         // Always-On mode: keep polling at 30 s so MQTT publishes on its
                         // configured cadence rather than only once every 5 min.
                         PreferencesManager(applicationContext).getCachedOffStateMode() ==
