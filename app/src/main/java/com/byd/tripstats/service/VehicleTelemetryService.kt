@@ -568,6 +568,8 @@ class VehicleTelemetryService : Service() {
                         val telemetry = snapshot.toTelemetry(carConfig)
                         lastTelemetry = telemetry
 
+                        // Before anything reads it: is this switch-on's data fresh yet (CarSession).
+                        com.byd.tripstats.util.CarSession.onTick(telemetry, vehicleDataSource.lastFeatureEventElapsedMs)
                         batteryVoltageHistoryRepository?.onTelemetry(telemetry)
                         tripRepository?.processTelemetry(telemetry)
                         chargingRepository?.onTelemetry(telemetry, carConfig)

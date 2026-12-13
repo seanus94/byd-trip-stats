@@ -6,7 +6,7 @@ import com.byd.tripstats.data.config.CarConfig
 import com.byd.tripstats.data.model.VehicleTelemetry
 import com.byd.tripstats.data.preferences.PreferencesManager
 import com.byd.tripstats.data.preferences.SocSource
-import com.byd.tripstats.sdk.DiLink5Platform
+import com.byd.tripstats.util.CarSession
 import com.byd.tripstats.util.Geoid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,14 +30,6 @@ class AbrpConnectionManager(context: Context) {
 
     companion object {
         private const val TAG = "AbrpConnectionManager"
-        /** How long the SoC must hold steady after the first live reading before uploads start. */
-        private const val SETTLE_MS = 10_000L
-        /** SoC movement allowed during the settle wait (fast DC charging moves ~0.5% in 10 s). */
-        private const val SETTLE_SOC_TOLERANCE = 1.0
-        /** DiLink 5: live events within this long mean the head unit, and so the car, is on. */
-        private const val DI5_AWAKE_EVENT_MS = 60_000L
-        /** Start anyway this long into a session if no live event from the car has arrived. */
-        private const val NO_EVENT_FALLBACK_MS = 45_000L
 
         /**
          * The state of charge to send in ABRP's `soc` field: the reading chosen under Settings →
@@ -56,78 +48,21 @@ class AbrpConnectionManager(context: Context) {
     init { CalculatedRangeHolder.init(appContext) }
 
     // ── Start-of-session gate ────────────────────────────────────────────────
-    // At start-up the app shows the last saved snapshot for a fast start, so the first readings
-    // can be the previous drive's SoC. Sending those makes ABRP see a sudden SoC drop once the
-    // live value arrives, which it learns as consumption. So nothing is sent until the car has
-    // delivered live data this session, the SoC has held steady, and a range has been
-    // calculated from it.
-    @Volatile private var sessionActive = false
-    @Volatile private var sessionStartElapsedMs = 0L
-    @Volatile private var firstLiveElapsedMs = 0L
-    @Volatile private var settleSoc: Double? = null
-    @Volatile private var ready = false
+    // Nothing is sent until CarSession confirms fresh, settled data for this switch-on (the
+    // restored snapshot's old SoC made ABRP read the drop to the live value as consumption) and a
+    // range has been calculated from it. A parked, switched-on DiLink-5 car counts as on.
+    @Volatile private var uploadSession = -1
 
-    private fun sessionReady(telemetry: VehicleTelemetry, carConfig: CarConfig?, lastSdkEventElapsedMs: Long): Boolean {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val active = telemetry.isCarOn || telemetry.isCharging ||
-            di5OnWhileParked(telemetry, lastSdkEventElapsedMs, now)
-        if (!active) {
-            if (sessionActive) Log.i(TAG, "Session ended — ABRP uploads paused until fresh data")
-            sessionActive = false
-            ready = false
-            return false
-        }
-        if (!sessionActive) {
-            sessionActive = true
-            ready = false
-            sessionStartElapsedMs = now
-            firstLiveElapsedMs = 0L
-            settleSoc = null
-            lastUploadAtMs = 0L // first upload goes as soon as the data is fresh
-        }
-        if (ready) return true
-
-        // 1. Live data from the car since this session began (not the restored snapshot). If the
-        //    car's event feed never fires, the service's regular polling has replaced the
-        //    snapshot well within NO_EVENT_FALLBACK_MS, so go on from there.
-        if (lastSdkEventElapsedMs <= sessionStartElapsedMs &&
-            now - sessionStartElapsedMs < NO_EVENT_FALLBACK_MS) return false
-        // The SoC ABRP will be sent, and the BMS one the range uses, must both be live.
-        val soc = socForAbrp(prefs.getCachedSocSource(), telemetry.socPanel, telemetry.soc)
-        if (soc <= 0.0 || (telemetry.soc <= 0.0 && telemetry.socPanel <= 0)) return false
-        if (firstLiveElapsedMs == 0L) {
-            firstLiveElapsedMs = now
-            settleSoc = soc
-            return false
-        }
-        // 2. SoC steady for SETTLE_MS — a stale value being replaced restarts the wait.
-        val held = settleSoc
-        if (held == null || kotlin.math.abs(soc - held) > SETTLE_SOC_TOLERANCE) {
-            firstLiveElapsedMs = now
-            settleSoc = soc
-            return false
-        }
-        if (now - firstLiveElapsedMs < SETTLE_MS) return false
-        // 3. A range calculated from that SoC.
+    private fun sessionReady(telemetry: VehicleTelemetry, carConfig: CarConfig?): Boolean {
+        if (!CarSession.active || !CarSession.ready) return false
         if (CalculatedRangeHolder.calculatedRangeKm(telemetry, carConfig) == null) return false
-
-        ready = true
-        Log.i(TAG, "Fresh data confirmed ${(now - sessionStartElapsedMs) / 1000}s into session — ABRP uploads start")
+        if (uploadSession != CarSession.sessionNumber) {
+            uploadSession = CarSession.sessionNumber
+            lastUploadAtMs = 0L // first upload of a session goes as soon as the data is fresh
+            Log.i(TAG, "Fresh data confirmed — ABRP uploads start")
+        }
         return true
     }
-
-    /**
-     * DiLink 5 reports no on/off state, and isCarOn there only turns true once the car moves or
-     * draws power — so a parked, switched-on car read as off and ABRP got nothing until the drive
-     * began. But BYD stops third-party apps within seconds of switch-off, so live events still
-     * arriving mean the car is on. The bodywork power level reading 0 (switched off) overrides it
-     * for those last seconds before the app is stopped.
-     */
-    private fun di5OnWhileParked(telemetry: VehicleTelemetry, lastSdkEventElapsedMs: Long, now: Long): Boolean =
-        DiLink5Platform.isDiLink5 &&
-            lastSdkEventElapsedMs in 1..now &&
-            now - lastSdkEventElapsedMs < DI5_AWAKE_EVENT_MS &&
-            telemetry.bodyworkPowerLevel != 0
 
     fun onTelemetry(
         telemetry: VehicleTelemetry,
@@ -137,14 +72,14 @@ class AbrpConnectionManager(context: Context) {
     ) {
         val config = AbrpConnectionStore.load(appContext)
         if (!config.enabled || config.userToken.isBlank()) return
-        if (!sessionReady(telemetry, carConfig, lastSdkEventElapsedMs)) return
+        if (!sessionReady(telemetry, carConfig)) return
         // Skip uploads while the car is turned off and not charging — ABRP only cares about
         // active driving/charging telemetry, and the foreground service stays alive 24/7
         // (keepServiceAliveWhenOff defaults to true), so without this gate the loop
         // would burn ~140 MB/day on idle uploads (a fresh TLS handshake per request
         // dominates the byte count) even when nothing about the car is changing.
-        // (Off and not charging is already refused by sessionReady above, which also counts a
-        // parked, switched-on DiLink-5 car as on.)
+        // (Off and not charging is already refused by sessionReady above via CarSession, which
+        // also counts a parked, switched-on DiLink-5 car as on.)
         val intervalMs = config.uploadIntervalSeconds.coerceIn(5, 120) * 1000L
         val now = System.currentTimeMillis()
         if (lastUploadAtMs > 0L && now - lastUploadAtMs < intervalMs) return

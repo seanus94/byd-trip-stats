@@ -410,6 +410,8 @@ class TripRepository private constructor(context: Context) {
     // at this cap — to test the prompt quickly, lower the timeout, not this value.
     // decideCarOffStop floors the effective cap above the timeout regardless.
     private val MAX_KEPT_OFF_MS = 30 * 60 * 1000L   // 30 minutes
+    /** Longest parked spell before a drive that is back-dated into the trip (parkedSwitchOnAnchor). */
+    private val MAX_PARKED_LEAD_MS = 60 * 60 * 1000L
 
     // Hard timeout after engine-off before the trip is automatically ended.
     // User-configurable in Settings → Preferences (default 3 min since 78aa345, 30 before). Read from
@@ -1607,6 +1609,30 @@ class TripRepository private constructor(context: Context) {
 
     // ── Core trip operations ──────────────────────────────────────────────────
 
+    /** When the last trip ended (or was discarded) in this process; 0 if none yet. */
+    private var lastTripEndedAtMs = 0L
+
+    /**
+     * DiLink 5: the switch-on to back-date an auto-started trip to, so the time and energy spent
+     * parked with the car on before driving off (warm-up, climate) belong to the trip. Only the
+     * current switch-on's first settled, live reading (CarSession), at most
+     * [MAX_PARKED_LEAD_MS] ago, after the last trip ended, and with the car still where it was
+     * (within 1 km — the trip opens once it has started moving). Switching on without driving
+     * still opens no trip.
+     */
+    private fun parkedSwitchOnAnchor(t: VehicleTelemetry, now: Long): com.byd.tripstats.util.CarSession.SwitchOn? {
+        if (!DiLink5Platform.isDiLink5) return null
+        val session = com.byd.tripstats.util.CarSession
+        val so = session.switchOn ?: return null
+        if (!session.active) return null
+        val leadMs = now - so.atMs
+        if (leadMs < 5_000L || leadMs > MAX_PARKED_LEAD_MS) return null
+        if (so.atMs <= lastTripEndedAtMs) return null
+        val a = so.telemetry
+        if (a.odometer > 0.0 && t.odometer > 0.0 && abs(t.odometer - a.odometer) > 1.0) return null
+        return so
+    }
+
     private suspend fun doStartTrip(
         telemetry: VehicleTelemetry,
         isManual: Boolean,
@@ -1655,7 +1681,16 @@ class TripRepository private constructor(context: Context) {
                 }
         } else 0L
         val clampedBackdateMs = backdateMs.coerceAtMost(maxBackdateMs)
-        val startTime = now - clampedBackdateMs
+        // Parked time before the drive (DiLink 5): start from the switch-on instead.
+        val switchOn = if (!isManual && journeyKm == 0.0) parkedSwitchOnAnchor(telemetry, now) else null
+        val anchorT = switchOn?.telemetry
+        val startTime = switchOn?.atMs ?: (now - clampedBackdateMs)
+        val startSoc = anchorT?.soc?.takeIf { it > 0.0 } ?: telemetry.soc
+        val startSocPanel = (anchorT?.socPanel?.takeIf { it > 0 } ?: telemetry.socPanel).toDouble()
+        // The counter only counts up within a switch-on; a value above the current one is no reading.
+        val startTotalDischarge = anchorT?.totalDischarge
+            ?.takeIf { it.isFinite() && it >= 0.0 && it <= telemetry.totalDischarge }
+            ?: telemetry.totalDischarge
 
         val startBatteryTemp = validBatteryTemp(telemetry.batteryTempAvg)
         val startCellTempMax = validCellTemp(telemetry.batteryCellTempMax)
@@ -1663,12 +1698,12 @@ class TripRepository private constructor(context: Context) {
         val trip = TripEntity(
             startTime           = startTime,
             startOdometer       = startOdometer,
-            startSoc            = telemetry.soc,
-            startSocPanel       = telemetry.socPanel.toDouble(),
-            startTotalDischarge = telemetry.totalDischarge,
+            startSoc            = startSoc,
+            startSocPanel       = startSocPanel,
+            startTotalDischarge = startTotalDischarge,
             isActive            = true,
             isManual            = isManual,
-            minSoc              = telemetry.soc,
+            minSoc              = minOf(startSoc, telemetry.soc.takeIf { it > 0.0 } ?: startSoc),
             avgBatteryTemp      = startBatteryTemp ?: 0.0,
             maxBatteryCellTemp  = startCellTempMax ?: Int.MIN_VALUE,
             minBatteryCellTemp  = startCellTempMin ?: Int.MAX_VALUE
@@ -1689,9 +1724,10 @@ class TripRepository private constructor(context: Context) {
         tripBestDistanceKm         = journeyKm
         tripBestTotalDischarge     = telemetry.totalDischarge
         tripIntegratedDischargeKwh = 0.0
-        tripCumulativeBmsDeltaKwh  = 0.0
+        // From the switch-on reading when back-dated, so the energy used while parked counts.
+        tripCumulativeBmsDeltaKwh  = (telemetry.totalDischarge - startTotalDischarge).coerceAtLeast(0.0)
         lastTripTotalDischarge     = telemetry.totalDischarge.takeIf { it.isFinite() && it >= 0.0 }
-        tripMinSoc                 = telemetry.soc
+        tripMinSoc                 = minOf(startSoc, telemetry.soc.takeIf { it > 0.0 } ?: startSoc)
 
         // Anchored above the reading (DiLink-5 post-boot whole number): the segment and the opening
         // point start where the car really is, like the trip.
@@ -1703,7 +1739,15 @@ class TripRepository private constructor(context: Context) {
         // Synthetic anchor point at the back-calculated trip start. Carries current
         // telemetry values but odometer/timestamp reflect the real car-on moment so
         // Charts/Route/Analysis tabs span the full trip.
-        if (clampedBackdateMs > 0L) {
+        if (anchorT != null) {
+            // The switch-on reading itself, so charts start where the trip does.
+            recordDataPoint(
+                tripId = tripId,
+                t = anchorT,
+                overrideTimestamp = startTime,
+                overrideOdometer = startOdometer
+            )
+        } else if (clampedBackdateMs > 0L) {
             recordDataPoint(
                 tripId = tripId,
                 t = telemetry,
@@ -1724,10 +1768,11 @@ class TripRepository private constructor(context: Context) {
         DiagLog.event(
             appContext, TAG,
             "trip start id=$tripId manual=$isManual " +
-                "soc=${"%.1f".format(telemetry.soc)} panel=${telemetry.socPanel} " +
+                "soc=${"%.1f".format(startSoc)} panel=${startSocPanel.toInt()} " +
                 "odo=${"%.1f".format(startOdometer)}" +
                 (anchoredOdometer?.let { " (read ${"%.1f".format(telemetry.odometer)}, anchored to the last trip's end)" } ?: "") +
                 " backdate=${clampedBackdateMs / 1000}s " +
+                (switchOn?.let { "parkedFromSwitchOn=${(now - it.atMs) / 1000}s " } ?: "") +
                 "journey=$journeyKm backAnchor=$backAnchorToJourney reason=${startReason ?: "-"}"
         )
     }
@@ -2015,6 +2060,7 @@ class TripRepository private constructor(context: Context) {
         )[tripId]
 
     private fun resetTripState() {
+        lastTripEndedAtMs     = System.currentTimeMillis()
         cachedCurrentTrip     = null
         lastRecordedTelemetry = null
         currentSegment        = null

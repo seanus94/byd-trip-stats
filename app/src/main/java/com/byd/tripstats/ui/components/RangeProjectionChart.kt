@@ -909,6 +909,46 @@ private fun RangeChartCanvas(
                     style = Stroke(width = 1.4f))
             }
 
+        } else if (bmsPoints.size == 1) {
+            // ── Parked: one point at 0 km ─────────────────────────────
+            // A switched-on car that hasn't moved has its starting point but no line yet. Show
+            // where the drive will start from — the BMS estimate and the projected range at
+            // 0 km, each carried across as a faint level with its value — instead of SCANNING.
+            val startX = xOf(0.0)
+            val valuePaint = android.graphics.Paint().apply {
+                textSize = 20f
+                textAlign = android.graphics.Paint.Align.RIGHT
+                isAntiAlias = true
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+            val unit = if (useImperial) "mi" else "km"
+            fun level(rangeKm: Double, color: Color, y: Float, label: String) {
+                drawLine(
+                    color.copy(alpha = 0.45f), Offset(startX, y), Offset(padL + chartW, y),
+                    strokeWidth = 1.4f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                )
+                drawCircle(color.copy(alpha = 0.35f), 9f, Offset(startX, y))
+                drawCircle(color, 4.5f, Offset(startX, y))
+                valuePaint.color = color.toArgb()
+                nc.drawText("$label ${rangeKm.roundToInt()} $unit", padL + chartW - 4f, y - 8f, valuePaint)
+            }
+            clipRect(bottom = padT + chartH) {
+                val bmsKm = bmsPoints.first().second
+                level(bmsKm, bmsAccent, yOf(bmsKm), "BMS")
+                projectedPoints.firstOrNull()?.second?.let { proj ->
+                    level(proj, accentColor, projectedY(proj), "Projected")
+                }
+            }
+            val subPaint = android.graphics.Paint().apply {
+                color = textColor.copy(alpha = 0.5f).toArgb()
+                textSize = 18f
+                textAlign = android.graphics.Paint.Align.CENTER
+                isAntiAlias = true
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+            nc.drawText("parked · line starts when you drive",
+                padL + chartW / 2f, padT + chartH - 10f, subPaint)
         } else {
             // ── Empty state: corner brackets + SCANNING callout ───────
             val bracketLen = 14f
