@@ -1541,7 +1541,12 @@ class TripRepository private constructor(context: Context) {
                 overrideOdometer       = validPoint?.odometer,
                 overrideSoc            = validPoint?.soc?.takeIf { it > 0.0 },
                 overrideSocPanel       = lastPanelSoc,
+                // Only a counter that advanced past the trip start is a reading. One that never
+                // moved (0 or flat, e.g. the car's total-discharge counter not readable) passes
+                // null, so doEndTrip falls through to the power-integrated energy re-summed from
+                // the data points above — otherwise the trip was stored with 0 kWh.
                 overrideTotalDischarge = validPoint?.totalDischarge
+                    ?.takeIf { it > activeTrip.startTotalDischarge }
             )
         } else {
             Log.i(TAG, "Resuming active trip ${activeTrip.id}")
