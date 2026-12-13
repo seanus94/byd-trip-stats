@@ -673,8 +673,15 @@ class VehicleTelemetryService : Service() {
                                 msSinceLastEvent > 10 * 60 * 1000L
                         // A DiLink-5 standstill held as car-on by the trip (see TripRepository.
                         // di5StandstillHeld; always false on DiLink-3) is a queue, not parking.
+                        // DiLink 5 parked with the car on: no on/off state there, but live HV-current
+                        // events with current flowing (DC-DC, climate) within the last minute mean the
+                        // pack is connected. Off, they stop — so this never holds a switched-off car awake.
+                        val di5HvLoadLive = DiLink5Platform.isDiLink5 &&
+                            vehicleDataSource.lastDi5HvLoadEventElapsedMs > 0L &&
+                            SystemClock.elapsedRealtime() - vehicleDataSource.lastDi5HvLoadEventElapsedMs < 60_000L
                         val carOnForSelfStop = telemetry.isCarOn ||
-                            tripRepository?.di5StandstillHeld?.value == true
+                            tripRepository?.di5StandstillHeld?.value == true ||
+                            di5HvLoadLive
                         val effectivelyOff = (!carOnForSelfStop && !telemetry.isCharging) ||
                                 (sdkSilent && !telemetry.isCharging)
                         if (effectivelyOff) {

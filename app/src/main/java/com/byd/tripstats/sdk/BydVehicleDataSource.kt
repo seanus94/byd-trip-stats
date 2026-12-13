@@ -261,6 +261,10 @@ internal fun carLockedFrom(di5Locks: List<Int?>?, lockGetter: () -> Int?): Int? 
 // current one.
 internal const val GPS_SPEED_MAX_FIX_AGE_MS = 10_000L
 
+// DiLink 5: HV current above this (A) in a live event means the pack is feeding a load — the car is
+// switched on. Off, the contactors are open and no current flows.
+internal const val DI5_HV_LIVE_MIN_AMPS = 0.2
+
 // Tolerated only on the wall-clock fallback, where a fix can be stamped slightly ahead of a system clock
 // that has not synced yet. Anything further ahead is not a fix whose age can be known.
 private const val GPS_WALL_CLOCK_SKEW_TOLERANCE_MS = 2_000L
@@ -1343,6 +1347,8 @@ class BydVehicleDataSource(context: Context) {
     // Updated on every SDK feature event (dispatchDynamicRawFeatureEvent).
     // Used by the service to widen the poll interval when the car stops talking.
     @Volatile var lastFeatureEventElapsedMs: Long = 0L
+    /** DiLink 5: when an HV current event last arrived with current flowing (applyDilink5HvCurrent); 0 = never. */
+    @Volatile var lastDi5HvLoadEventElapsedMs: Long = 0L
         private set
 
     private var snapshotTick = 0
@@ -6150,6 +6156,9 @@ class BydVehicleDataSource(context: Context) {
      */
     fun applyDilink5HvCurrent(amps: Double) {
         if (amps !in -2000.0..2000.0) return
+        // A live HV current event with current flowing: the pack is connected, so the car is on
+        // (or charging). Used to keep a parked, switched-on DiLink-5 car from self-stopping.
+        if (kotlin.math.abs(amps) > DI5_HV_LIVE_MIN_AMPS) lastDi5HvLoadEventElapsedMs = SystemClock.elapsedRealtime()
         _vehicleSnapshot.value = _vehicleSnapshot.value.copy(batteryTotalCurrent = amps)
         publishSnapshot()
     }
