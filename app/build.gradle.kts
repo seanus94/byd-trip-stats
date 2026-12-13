@@ -67,7 +67,11 @@ android {
         minSdk = 29
         targetSdk = 29
         versionCode = computedVersionCode
-        versionName = computedVersionName
+        // Custom builds: tag the cloud build number on (e.g. 2.21.0.custom14) so the installed
+        // build can be told apart in the app. The extra dotted part parses as 0 in
+        // UpdateRepository.isNewerVersion, and has no "-", so it never reads as a pre-release.
+        versionName = computedVersionName +
+            (System.getenv("GITHUB_RUN_NUMBER")?.let { ".custom$it" } ?: "")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Run instrumented tests as a separate package with its own isolated data
