@@ -63,7 +63,10 @@ object CarSession {
         if (ready) return
 
         // 1. Live data since this session began (not the restored snapshot).
-        if (lastSdkEventElapsedMs <= sessionStartElapsedMs &&
+        // DiLink 5's polled power level reading ON counts as live too (the restored snapshot
+        // doesn't carry it), so don't wait for an event that platform may not send.
+        val di5LiveByPower = DiLink5Platform.isDiLink5 && (t.bodyworkPowerLevel ?: 0) > 0
+        if (!di5LiveByPower && lastSdkEventElapsedMs <= sessionStartElapsedMs &&
             now - sessionStartElapsedMs < NO_EVENT_FALLBACK_MS) return
         if (t.soc <= 0.0 && t.socPanel <= 0) return
         val soc = t.soc.takeIf { it > 0 } ?: t.socPanel.toDouble()
@@ -87,11 +90,17 @@ object CarSession {
             "(soc=${"%.1f".format(t.soc)} panel=${t.socPanel} odo=${"%.1f".format(t.odometer)})")
     }
 
-    private fun di5OnWhileParked(t: VehicleTelemetry, lastSdkEventElapsedMs: Long, now: Long): Boolean =
-        DiLink5Platform.isDiLink5 &&
-            lastSdkEventElapsedMs in 1..now &&
-            now - lastSdkEventElapsedMs < DI5_AWAKE_EVENT_MS &&
-            t.bodyworkPowerLevel != 0
+    /**
+     * DiLink 5, parked: the bodywork power level above 0 (the car reports it is switched on; it is
+     * polled every tick, so it is live while the app runs), or — where that isn't readable — live
+     * events still arriving. A level of 0 (switched off) always means off.
+     */
+    private fun di5OnWhileParked(t: VehicleTelemetry, lastSdkEventElapsedMs: Long, now: Long): Boolean {
+        if (!DiLink5Platform.isDiLink5) return false
+        val level = t.bodyworkPowerLevel
+        if (level != null) return level > 0
+        return lastSdkEventElapsedMs in 1..now && now - lastSdkEventElapsedMs < DI5_AWAKE_EVENT_MS
+    }
 
     private object DiagLogLite {
         fun i(msg: String) = android.util.Log.i("CarSession", msg)
