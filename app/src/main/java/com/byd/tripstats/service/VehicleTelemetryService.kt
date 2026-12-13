@@ -679,11 +679,15 @@ class VehicleTelemetryService : Service() {
                         val di5HvLoadLive = DiLink5Platform.isDiLink5 &&
                             vehicleDataSource.lastDi5HvLoadEventElapsedMs > 0L &&
                             SystemClock.elapsedRealtime() - vehicleDataSource.lastDi5HvLoadEventElapsedMs < 60_000L
+                        // DiLink 5: BYD stops third-party apps at switch-off, so a running app means
+                        // the car is on — never self-stop for "car off" there. (di5HvLoadLive kept as
+                        // a logged signal for diagnosis.)
                         val carOnForSelfStop = telemetry.isCarOn ||
                             tripRepository?.di5StandstillHeld?.value == true ||
-                            di5HvLoadLive
+                            di5HvLoadLive ||
+                            DiLink5Platform.isDiLink5
                         val effectivelyOff = (!carOnForSelfStop && !telemetry.isCharging) ||
-                                (sdkSilent && !telemetry.isCharging)
+                                (sdkSilent && !telemetry.isCharging && !DiLink5Platform.isDiLink5)
                         if (effectivelyOff) {
                             if (carOffSinceMs == 0L) {
                                 carOffSinceMs = SystemClock.elapsedRealtime()
